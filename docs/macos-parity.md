@@ -42,8 +42,9 @@ must be rewritten in the same change.
 | Print preview | `show_print_ui` = false | The print path needs its own verification pass on a real session. |
 | Find in page (native) | honest no-ops; `find_probe` = false | WebKit has no find-in-page API in the pinned bindings; the private `WKFindInteractionHost` is out of bounds. |
 
-## Two known behavioural differences from the other backends
+## Known behavioural differences from the other backends
 
+- TLS classification: WKWebView exposes no UI-process path to the serving certificate, so `tls_state` answers `NotTls` for plaintext (observable from the scheme) and `Unreadable` for everything secured, with `tls_issuer` returning None; the interception warning cannot fire here, and unix's issuer classification needs a wry patch relaying the authentication challenge. Same shape as Windows's answer.
 - Blocking is enforced inside the engine, so per-request UI-process behaviour
   (WebView2's NavigationStarting veto) is structurally absent. Where a
   decision must precede a navigation (ending an allowance), this backend does

@@ -334,6 +334,31 @@ mod session_wipe_tests {
     }
 
     #[test]
+    fn macos_tls_state_never_claims_normal_from_the_scheme() {
+        // Faye's round-three finding: the scheme answering `https` is not a
+        // certificate verdict, and the old code returned `Normal` from it
+        // alone, so the interception warning could never fire even under a
+        // MITM. The pinned shape: `http` answers `NotTls` (no chain exists),
+        // everything else falls through to the error verdict with
+        // `Unreadable` as the default, and `Normal` appears nowhere in the
+        // function.
+        let source = include_str!("macos.rs");
+        let function = between(source, "fn tls_state(", "pub fn tls_issuer");
+        assert!(
+            !function.contains("TlsState::Normal"),
+            "tls_state must not claim Normal: this process never read a chain"
+        );
+        assert!(
+            function.contains("TlsState::Unreadable"),
+            "the secured-scheme default must be Unreadable"
+        );
+        assert!(
+            function.contains("\"http\""),
+            "plaintext stays observable from the scheme"
+        );
+    }
+
+    #[test]
     fn macos_mask_matches_the_site_data_promise() {
         // macos.rs is cfg-excluded on this Linux test host, so inspect the
         // wipe where CI can see it. Same class of compile-time tripwire as

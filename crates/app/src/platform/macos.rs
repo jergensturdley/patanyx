@@ -1898,19 +1898,26 @@ pub fn page_insecure(view: &TabView) -> bool {
 
 pub fn tls_state(webview: &WebView, view: &TabView) -> TlsState {
     let st = view.state.borrow();
-    // The live URL's scheme is the engine's own current truth; the state's
-    // last verdict fills in when there is no URL to read yet.
+    // Plaintext is observable from the scheme alone: no chain exists to
+    // classify, so `NotTls` there is a statement about the transport, not a
+    // guess about a certificate. A secured scheme is NOT that statement: the
+    // scheme says nothing about the chain, and WKWebView exposes no
+    // UI-process path to the serving certificate (see `tls_issuer`), so
+    // answering `Normal` from the scheme would tell the user their traffic
+    // is verified when this process never read a certificate at all. It
+    // answers `Unreadable` instead, the same shape as Windows: a statement
+    // about this browser, not about the site. The interception warning
+    // cannot fire here until a wry patch relays the authentication
+    // challenge; when one does, this arm classifies for real.
     // SAFETY: main-thread property read.
     if let Some(url) = unsafe { webview.webview().URL() } {
         if let Some(scheme) = url.scheme() {
-            match scheme.to_string().as_str() {
-                "https" => return TlsState::Normal,
-                "http" => return TlsState::NotTls,
-                _ => {}
+            if scheme.to_string() == "http" {
+                return TlsState::NotTls;
             }
         }
     }
-    st.tls_error_verdict.unwrap_or(TlsState::NotTls)
+    st.tls_error_verdict.unwrap_or(TlsState::Unreadable)
 }
 
 pub fn tls_issuer(_webview: &WebView, view: &TabView) -> Option<String> {
@@ -2475,10 +2482,11 @@ pub fn tick_auto_freeze(view: &TabView, now: Instant) -> (bool, Option<Instant>)
 }
 
 /// Strip the source address from a finished download's Mark-of-the-Web.
-/// A no-op here: quarantine attributes (`com.apple.quarantine`) are written
-/// by LaunchServices for apps that opt in, and WKWebView downloads via this
-/// process do not carry provenance xattrs to scrub. Present so `platform`
-/// exposes one shape on both targets. See `platform::motw`.
+/// Checked on hardware 2026-11-09 (macOS 27.2): a WKWebView download saved
+/// through this process arrives WITH `com.apple.quarantine` written by
+/// WebKit itself (`0083;<epoch>;;`), so Gatekeeper's first-open warning is
+/// already there and there is nothing to scrub or add. Present so
+/// `platform` exposes one shape on every target. See `platform::motw`.
 pub fn scrub_download_mark(_path: &std::path::Path) -> super::motw::Outcome {
     super::motw::Outcome::NotApplicable
 }
