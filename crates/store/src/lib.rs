@@ -20,7 +20,9 @@
 //!   download reads while the vault is locked.
 //!
 //! The two stores still never share a key. A version 3 Library's key is
-//! random, and reaches the file wrapped under a key the vault derives from
+//! random (a Library that moved from version 1 keeps its derived key only
+//! until `rekey.rs` renews it, normally in the same passphrase change), and
+//! reaches the file wrapped under a key the vault derives from
 //! its master for this purpose alone (`Vault::library_key`). A version 1
 //! Library's key is derived from the passphrase, pre-hashed with a
 //! store-specific domain label before Argon2id (see `crypto.rs`), so it is
@@ -67,24 +69,38 @@
 //! its owner's first passphrase change, opens with the vault instead of the
 //! passphrase; its layout is in `format.rs`.
 
+mod addon;
 mod blob;
 mod crypto;
 mod error;
 mod format;
 mod library_backup;
+mod sealed_json;
+/// Secret data as JSON in one exactly sized, wiped buffer (see sealed_json.rs).
+pub use sealed_json::to_vec as sealed_json_to_vec;
 #[cfg(test)]
 mod library_backup_tests;
 #[cfg(test)]
 mod library_key_tests;
 mod model;
 pub mod provenance;
+mod rekey;
+#[cfg(test)]
+mod rekey_tests;
 mod retire;
 #[cfg(test)]
 mod retire_tests;
 #[cfg(test)]
 mod writer_tests;
 
+pub use addon::{
+    addon_backup_index, addon_id_ok, addon_ids, addon_stored_len, addons_dir, valid_collection, valid_site, AddonLimits, AddonNamespace,
+    AddonNamespaceInput, AddonRestore, AddonRestorer, AddonWriteError, PageEntry, PageMeta, SiteChange,
+    ADDON_BACKUP_INDEX, ADDON_MAX_INDEX_BYTES, ADDON_MAX_PAGES, ADDON_MAX_PAGE_BYTES, ADDON_MAX_SITE_BYTES,
+    ADDON_MAX_TITLE_CHARS, ADDON_QUOTA_BYTES,
+};
 pub use error::StoreError;
+pub use rekey::{recover_rekey, rekey_journal_exists, RekeyError, RekeyReport, MAX_UNFINISHED_ATTEMPTS};
 pub use library_backup::{
     is_valid_blob_id, validate_backup, BackupError, BackupPictures, KeptDownloads, LibraryBackup,
     RestoreInProgress,
@@ -92,6 +108,7 @@ pub use library_backup::{
     MAX_BACKUP_PICTURE_BYTES, MAX_BOOKMARKS, MAX_SHELF_SEQ,
 };
 pub use model::{
+    Preserved,
     existing_folder_name, normalize_folder_name, ArchiveRecord, Bookmark, DivergenceLevel, DivergenceOverride,
     DownloadRecord, PageSnapshot, RecordedDigest, Shelf, ShelfGroup, ShelfTab, StoreData,
 };
@@ -114,9 +131,10 @@ pub struct Store {
     path: PathBuf,
     /// The Library's data key. A version 1 file derives it from the
     /// passphrase; a version 3 file carries it wrapped under the vault's
-    /// Library key. It never changes, not even when the Library moves from
-    /// version 1 to 3, which is what keeps every picture blob and every
-    /// provenance MAC valid.
+    /// Library key. The move from version 1 to 3 keeps it, which keeps every
+    /// picture blob and provenance MAC valid through the move; `rekey.rs` then
+    /// renews it once, re-encrypting all of them, so the passphrase the move
+    /// retired no longer derives it.
     key: Zeroizing<[u8; crypto::KEY_LEN]>,
     provenance_key: Zeroizing<[u8; crypto::KEY_LEN]>,
     envelope: Envelope,
@@ -460,10 +478,9 @@ impl Store {
                 wrapped,
             } => format::encode_header_v3(wrap_nonce, wrapped, &nonce).to_vec(),
         };
-        let plaintext = Zeroizing::new(
-            serde_json::to_vec(&self.data)
-                .map_err(|e| StoreError::Crypto(format!("json encode: {e}")))?,
-        );
+        // One exactly sized buffer: see sealed_json.rs.
+        let plaintext = sealed_json::to_vec(&self.data, false)
+            .map_err(|e| StoreError::Crypto(format!("json encode: {e}")))?;
         let ciphertext = crypto::encrypt(&self.key, &nonce, &header, &plaintext)?;
         let mut out = Vec::with_capacity(header.len() + ciphertext.len());
         out.extend_from_slice(&header);
@@ -500,6 +517,9 @@ impl Store {
     // and only then the vault. A failure before the vault moves leaves both
     // opening with the current passphrase, whatever the Library's version by
     // then: a version 3 Library opens through the vault's unchanged master.
+    // After the vault moves, the same change re-keys the Library (`rekey.rs`)
+    // so the retired passphrase no longer derives its key; a re-key that does
+    // not finish cleanly is tried again at the next unlock.
 
     /// 1 for a Library from before version 3 that has not moved yet, 3 for
     /// every other.
@@ -512,10 +532,13 @@ impl Store {
 
     /// Moves a version 1 Library into the vault: ONE atomic write of a
     /// version 3 file carrying the same data key, wrapped under
-    /// `library_key`, so no picture and no download record is re-keyed. The
-    /// version 1 salt is recorded inside the encrypted contents, never in a
-    /// header, so later changes still recognize that file's leftover copies.
-    /// A version 3 Library is left as it is.
+    /// `library_key`, so the move itself re-encrypts no picture and no
+    /// download record. That key is still the one the retired passphrase
+    /// derived, so the caller re-keys the Library next (`rekey`), which
+    /// `needs_rekey` reports until it is done. The version 1 salt is recorded
+    /// inside the encrypted contents, never in a header, so later changes
+    /// still recognize that file's leftover copies. A version 3 Library is
+    /// left as it is.
     ///
     /// A failure leaves file and memory as they were. The directory flush is
     /// best effort here; the change confirms it with `confirm_durable` before
@@ -551,6 +574,30 @@ impl Store {
             return Ok(());
         };
         retire::retire_leftovers(&self.path, &salt.0, || retire::flush_dir(&self.path))
+    }
+
+    /// The salt every leftover copy of this Library's version 1 file carries
+    /// (`retire.rs`): a version 1 Library's own, from its header, or the one
+    /// a version 3 Library recorded when it moved into the vault. `None` for
+    /// a Library that never was version 1, which has no such copies. An
+    /// import that replaces this Library takes it first
+    /// (`retire_v1_leftovers_at`).
+    pub fn v1_leftover_salt(&self) -> Option<[u8; crypto::SALT_LEN]> {
+        match &self.envelope {
+            Envelope::V1 { salt, .. } => Some(*salt),
+            Envelope::V3 { .. } => self.data.v1_salt.map(|recorded| recorded.0),
+        }
+    }
+
+    /// [`Store::v1_leftover_salt`] for a Library that is not open: the salt
+    /// in the header of the version 1 file at `path`, read without its
+    /// passphrase. `None` for a file of any other version, one that is not
+    /// this store's, or none. A version 3 Library keeps its version 1 salt
+    /// inside its encrypted contents, so only the open Library can give that
+    /// one. The header is not authenticated until the passphrase opens the
+    /// file; the salt is only ever used to recognize copies of that very file.
+    pub fn v1_salt_on_disk(path: &Path) -> Option<[u8; crypto::SALT_LEN]> {
+        retire::v1_salt_of(path)
     }
 
     /// Confirms the Library's directory entry is on disk, strictly: what a
@@ -1580,6 +1627,23 @@ impl Store {
     }
 }
 
+/// Removes the leftover copies of the version 1 Library file whose salt was
+/// `v1_salt` from beside `store_path`, with no Library open: for an import
+/// that has just put a new Library at `store_path` in place of that one. The
+/// new Library records no version 1 salt, so no later passphrase change
+/// could prove those copies ours, and each would go on opening with the
+/// passphrase it was written under. The same rule as
+/// `Store::retire_v1_leftovers` (`retire.rs`): only the writer's two names,
+/// only copies the salt proves, never the file at `store_path` itself, and
+/// anything else shaped like a Library kept and reported.
+/// `LeftoversRetained` when one could not be confirmed gone.
+pub fn retire_v1_leftovers_at(
+    store_path: &Path,
+    v1_salt: &[u8; crypto::SALT_LEN],
+) -> Result<(), StoreError> {
+    retire::retire_leftovers(store_path, v1_salt, || retire::flush_dir(store_path))
+}
+
 // No manual Drop impl: both keys wipe themselves via Zeroizing, and — by
 // the tiered-sensitivity design above — bookmark/provenance entries are not
 // treated as in-memory secrets the way vault passwords are.
@@ -1703,9 +1767,10 @@ enum Fault {
 /// rename) stays where it is: it holds only ciphertext under the Library's
 /// key, mode 0600, and nothing ever reads it. Removing such files at unlock
 /// was considered and dropped (plan review, 2026-09-27): deleting stored
-/// ciphertext would be a retention change of its own. The one exception is a
-/// passphrase change, which removes the leftover copies of a version 1 file,
-/// since those would still open with the old passphrase (`retire.rs`).
+/// ciphertext would be a retention change of its own. The exceptions are a
+/// passphrase change and an import that replaces the Library, which remove
+/// the leftover copies of a version 1 file, since those would still open with
+/// the old passphrase (`retire.rs`).
 fn atomic_replace(path: &Path, bytes: &[u8], fault: Fault) -> Result<(), StoreError> {
     let dir = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
@@ -1849,6 +1914,44 @@ mod tests {
     /// per unlock.
     fn make_store(path: &Path, passphrase: &str) -> Store {
         Store::create_with_params(path, passphrase, 8192, 1, 1).unwrap()
+    }
+
+    // ---- Keys this build does not know --------------------------------------
+
+    /// A key written by another build (a newer one, or a Nabu-X build with
+    /// data this build has no field for) survives this build's saves,
+    /// unchanged, through an unrelated edit and a reopen (R-013).
+    #[test]
+    fn a_key_this_build_does_not_know_survives_its_saves() {
+        let path = test_path("unknown-key");
+        let mut store = make_store(&path, "pw");
+        let kept = serde_json::json!([{"id": "a1", "url": "https://example.com/", "history": [{"at_ms": 1, "n": 2.5}]}]);
+        store.data.other.insert("trackers".to_string(), model::Preserved(kept.clone()));
+        store.data.other.insert("game_hosts".to_string(), model::Preserved(serde_json::json!(["play.example"])));
+        store.save().unwrap();
+        let mut reopened = Store::unlock(&path, "pw").unwrap();
+        assert_eq!(reopened.data.other.get("trackers"), Some(&model::Preserved(kept.clone())));
+        // An unrelated edit saves the whole Library: both keys are still there.
+        reopened.add_bookmark("https://example.org/", "Example").unwrap();
+        let again = Store::unlock(&path, "pw").unwrap();
+        assert_eq!(again.data.other.get("trackers"), Some(&model::Preserved(kept)));
+        assert_eq!(again.data.other.get("game_hosts"), Some(&model::Preserved(serde_json::json!(["play.example"]))));
+        assert_eq!(again.bookmarks().len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Keys this build knows never land in the map, and a Nabu-X build's
+    /// Game mode sites (no field here) do.
+    #[test]
+    fn known_keys_are_not_kept_twice() {
+        let data: StoreData =
+            serde_json::from_str(r#"{"schema":1,"bookmark_folders":["Work"],"game_hosts":["a.example"],"zzz_new":{"x":1}}"#).unwrap();
+        assert_eq!(data.bookmark_folders, ["Work"]);
+        assert_eq!(data.other.keys().collect::<Vec<_>>(), ["game_hosts", "zzz_new"]);
+        let written = serde_json::to_value(&data).unwrap();
+        assert_eq!(written["zzz_new"], serde_json::json!({"x": 1}));
+        assert_eq!(written["game_hosts"], serde_json::json!(["a.example"]));
+        assert!(!format!("{data:?}").contains("\"x\""), "Debug never prints a kept value");
     }
 
     // ---- the archive ----------------------------------------------------
@@ -2878,6 +2981,16 @@ pub const MAX_ARCHIVE_RECORDS: usize = 200;
 pub const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
 impl Store {
+    /// The Library's data key, for keys derived from it (add-on namespaces).
+    pub(crate) fn data_key(&self) -> &[u8; crypto::KEY_LEN] {
+        &self.key
+    }
+
+    /// Where the store file lives.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The blob directory sits beside the store file. Opened on demand
     /// rather than held: it is a path plus a derived key, so constructing
     /// it costs one hash, and a store whose archive directory cannot be

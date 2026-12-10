@@ -22,6 +22,7 @@ must be rewritten in the same change.
 - Strict Tabs, private (ephemeral) tabs on an ephemeral `WKWebsiteDataStore`, ITP (WebKit ships it on; no toggle exists).
 - Session wipe at first tab: every public website-data type, asked of `WKWebsiteDataStore` itself (`allWebsiteDataTypes()`), cleared once per process, held behind WebKit's async completion. A type WebKit adds later is wiped by default. Strict-transport data is deliberately NOT cleared, matching unix.
 - Downloads, file open/save panels, clipboard, page capture (visible area), find-in-page UI state, devtools, tunnel proxying, the fingerprint-probe IPC channel (the only channel any content view gets).
+- Add-on window (1.1.x): a sibling webview over the active page, lifted above every tab after each build, show and layout. Its own non-persistent website-data store; the host's navigation lock, CSP and new-window and download refusals are the fence, which is enough because WebKit decides a navigation before sending it (WebView2 needs a request wall for the same promise). Export asks for a folder through `NSOpenPanel`.
 - About page: names the engine as WKWebView and compiles an attribution file generated for this configuration, so the objc2 and block2 notices travel with the binary (`scripts/shipping-licenses.py` carries the darwin configs). The accent disclosure sentence compiles in here too, because the scrollbar colour reaches pages through the injected style (`set_page_scrollbar`), exactly as on Windows.
 
 ## Reported off, honestly
@@ -40,6 +41,7 @@ must be rewritten in the same change.
 | Custom window frame | `custom_window_frame()` = false | macOS keeps the standard title bar, matching unix. |
 | Engine sandbox row | "not_attempted" | WebKit's WebContent sandbox is the OS's, always on, and not queryable through the pinned bindings. |
 | Print preview | `show_print_ui` = false | The print path needs its own verification pass on a real session. |
+| Send selection to add-on | the tab's capture is held but never filled | The offer lives in the page's native context menu, and this backend has no NSMenu wiring for content views yet (the chrome's own UI is unaffected). |
 | Find in page (native) | honest no-ops; `find_probe` = false | WebKit has no find-in-page API in the pinned bindings; the private `WKFindInteractionHost` is out of bounds. |
 
 ## Known behavioural differences from the other backends

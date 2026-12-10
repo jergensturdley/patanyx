@@ -13,6 +13,9 @@
 //! one that nothing overwrites, named `.tmp-<32 lowercase hex>`, or
 //! `<library name>.tmp` from builds up to 1.0.2. A passphrase change removes
 //! every one it can prove is a copy of this Library, and reports the rest.
+//! So does an import that replaces the Library (`retire_v1_leftovers_at`),
+//! since the Library it puts in place records no version 1 salt and no later
+//! change could prove them ours.
 //!
 //! # What is removed
 //!
@@ -29,9 +32,11 @@
 //!
 //! Anything else shaped like a Library (a version 1 file not proven ours, a
 //! version this build does not know) is kept, and the change reports it. A
-//! version 3 file is never a candidate: it holds nothing a passphrase opens,
-//! and the Library itself is version 3 whenever this runs, so it can never be
-//! the file removed. A file that is not this store's, or that stops before
+//! version 3 file is never a candidate HERE: the Library itself is version 3
+//! whenever this runs, so it can never be the file removed. (A version 3 copy
+//! made under a data key that `rekey.rs` has since retired does still read
+//! with the old passphrase; `retire_v3_leftovers` removes those, proven by the
+//! retired key's check value.) A file that is not this store's, or that stops before
 //! its salt, is kept silently.
 //!
 //! No other process of this build or later writes this Library meanwhile: the
@@ -196,6 +201,73 @@ fn is_temp_name(name: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
+}
+
+/// Removes the writer's crash leftovers that are VERSION 3 copies of this
+/// Library made under a data key a re-key has since retired (`rekey.rs`):
+/// the wrapped key in such a copy, unwrapped with the vault's Library key, is
+/// the retired key, so it still reads with the old passphrase and the
+/// version 1 salt. Proven by `old_check`, the retired key's check value;
+/// every other entry is kept. Same names, same safe open, same reporting as
+/// `retire_leftovers`.
+pub(crate) fn retire_v3_leftovers(
+    library: &Path,
+    library_key: &[u8; crate::crypto::KEY_LEN],
+    old_check: &str,
+    flush: impl FnOnce() -> io::Result<()>,
+) -> Result<(), StoreError> {
+    let entries = match fs::read_dir(library_dir(library)) {
+        Ok(entries) => entries.map(|entry| entry.map(|entry| (entry.file_name(), entry.path()))),
+        Err(error) => return Err(retained(Some(error), 0)),
+    };
+    retire_entries(library, entries, |path| classify_v3(library_key, old_check, path), flush)
+}
+
+/// A version 3 copy whose key is the retired one is ours; anything else,
+/// including a version 1 file (that is `retire_leftovers`' job), is kept.
+fn classify_v3(
+    library_key: &[u8; crate::crypto::KEY_LEN],
+    old_check: &str,
+    path: &Path,
+) -> io::Result<Leftover> {
+    let Some(file) = open_leftover(path)? else {
+        return Ok(Leftover::Foreign);
+    };
+    let mut head = Vec::with_capacity(format::HEADER_LEN_V3);
+    file.take(format::HEADER_LEN_V3 as u64).read_to_end(&mut head)?;
+    let Ok(header) = format::decode_header_v3(&head) else {
+        return Ok(Leftover::Foreign);
+    };
+    let unwrapped = crate::crypto::decrypt(
+        library_key,
+        &header.wrap_nonce,
+        &head[..format::WRAP_AAD_LEN],
+        &header.wrapped,
+    );
+    Ok(match unwrapped {
+        Ok(key) if key.len() == crate::crypto::KEY_LEN => {
+            let mut held = [0u8; crate::crypto::KEY_LEN];
+            held.copy_from_slice(&key);
+            let ours = crate::rekey::check_value(&held) == old_check;
+            zeroize::Zeroize::zeroize(&mut held);
+            if ours { Leftover::Ours } else { Leftover::Foreign }
+        }
+        _ => Leftover::Foreign,
+    })
+}
+
+/// The salt in the header of the version 1 Library file at `path`, read
+/// without its passphrase through the same safe open as a leftover
+/// (`Store::v1_salt_on_disk`). `None` for anything else: another version, a
+/// file that is not this store's or stops inside its header, a link, a FIFO,
+/// or nothing there.
+pub(crate) fn v1_salt_of(path: &Path) -> Option<[u8; SALT_LEN]> {
+    let file = open_leftover(path).ok()??;
+    let mut head = Vec::with_capacity(format::HEADER_LEN);
+    file.take(format::HEADER_LEN as u64)
+        .read_to_end(&mut head)
+        .ok()?;
+    format::decode_header(&head).ok().map(|header| header.salt)
 }
 
 /// Reads as much of an entry named like a leftover as its judgment needs.

@@ -66,7 +66,7 @@ const MIN_MACOS_WEBKIT: [u32; 3] = [14, 0, 0];
 const MACOS_WEBKIT_ADVISORY: &str = "WebKit ships with macOS updates; PATANYX cannot pin it. Keep macOS updated.";
 
 pub struct Hosts {
-    /// Held so the window outlives the event loop (main.rs moves it in here);
+    /// Held so the window outlives the event loop (lib.rs moves it in here);
     /// every webview is a child of this window's content view.
     _window: Window,
     /// What the chrome is using along top/left/right, logical px. Store-only
@@ -82,6 +82,12 @@ pub struct Hosts {
     /// by set_page_fullscreen; nothing reads it yet, because no engine event
     /// can enter fullscreen on this backend (see the page-fullscreen note).
     fullscreen: Cell<bool>,
+    /// The active page's rectangle from the last layout, logical px with a
+    /// top-left origin. The add-on window is placed relative to it.
+    page_area: Cell<(f64, f64, f64, f64)>,
+    /// The add-on webview's native view while one is open, kept so it can be
+    /// lifted back above content views created or reordered after it.
+    addon_view: RefCell<Option<Retained<NSView>>>,
 }
 
 /// One per tab. Opaque to the rest of the crate, like unix's.
@@ -97,6 +103,11 @@ pub struct TabView {
     /// with evidence, the way unix's script slot does -- not to enable
     /// removal.
     youtube_script: RefCell<bool>,
+    /// The menu-selection capture the add-on reads from. Held for the shared
+    /// code's invalidation calls; nothing fills it here, because this backend
+    /// has no native page context menu to offer "send to add-on" from (see
+    /// docs/macos-parity.md).
+    pub(crate) selection: crate::addon_selection::SharedCapture,
 }
 
 pub fn create_hosts(window: Window) -> Hosts {
@@ -106,6 +117,8 @@ pub fn create_hosts(window: Window) -> Hosts {
         _strip_top: Cell::new(CHROME_HEIGHT_PX),
         lifted: Cell::new(false),
         fullscreen: Cell::new(false),
+        page_area: Cell::new((0.0, 0.0, 0.0, 0.0)),
+        addon_view: RefCell::new(None),
     }
 }
 
@@ -339,6 +352,7 @@ pub fn build_content(
         id,
         state,
         youtube_script: RefCell::new(false),
+        selection: crate::addon_selection::Capture::new(id),
     };
     apply_policy(&webview, &view, policy);
     // GPC's navigator property, document-start, all frames — main world, so
@@ -1458,7 +1472,7 @@ pub fn on_ad_overlap_computed(hosts: Vec<String>, proxy: &EventLoopProxy<UserEve
         return false;
     }
     // Register the proxy first: the very first computation may come back
-    // before any tab build ran (main.rs asks at boot, before the first tab).
+    // before any tab build ran (lib.rs asks at boot, before the first tab).
     OVERLAP_WAKE.with(|w| *w.borrow_mut() = Some(proxy.clone()));
     match next {
         None => {
@@ -2324,6 +2338,7 @@ pub fn layout(
             super::PAGE_FRAME_PX,
         );
         set_bounds_logical(page, x, y, w, h);
+        hosts.page_area.set((x, y, w, h));
 
         // Side by Side: the right-hand page shares the active page's
         // rectangle, moved right by its width plus the shared gap. The left
@@ -2358,6 +2373,9 @@ pub fn layout(
                 chrome.webview().into_super().into_super(),
                 lift,
             );
+            // The reorder re-adds both views at the front; the add-on goes
+            // back above them on the same queue, after it.
+            raise_addon(hosts);
         }
     }
 }
@@ -2412,6 +2430,135 @@ fn reorder_views(page: Retained<NSView>, chrome: Retained<NSView>, chrome_on_top
             content.addSubview_positioned_relativeTo(&page, NSWindowOrderingMode::Above, None);
         }
     });
+}
+
+// ---- add-on window ----
+// The add-on webview is a sibling of the tabs in the window's content view,
+// placed over the active page and lifted to the front, the Windows shape.
+// WebKit decides a navigation before it sends it, as WebKitGTK does, so the
+// navigation lock, the CSP and the new-window and download refusals are the
+// fence; no per-request wall is needed (that wall is WebView2's, which sends
+// refused navigations anyway).
+
+/// The add-on webview's builder: a NON-PERSISTENT website-data store of its
+/// own, never the store the tabs share. wry's macOS backend keys persistent
+/// stores by identifier rather than by folder, so the folder the host chose
+/// is created (the host owns and removes it) and the engine writes nothing
+/// there or anywhere else: the store lives and dies with the view.
+pub fn new_addon_webview_builder(dir: &std::path::Path) -> Result<WebViewBuilder<'static>, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("add-on engine folder: {e}"))?;
+    Ok(WebViewBuilder::new().with_incognito(true))
+}
+
+/// Window resizes reach the add-on through `layout`, which every resize
+/// already runs; nothing to connect (the Windows shape).
+pub fn connect_addon_layout(_hosts: &Hosts, _proxy: &EventLoopProxy<UserEvent>) {}
+
+/// No native key or focus wiring, the same as this backend's tabs: unix's
+/// versions are GTK-signal shaped. Escape is the add-on's own on every
+/// backend; Ctrl+Shift+J arrives through the chrome when it has focus.
+pub fn connect_addon_presence(_webview: &WebView, _proxy: &EventLoopProxy<UserEvent>) {}
+
+/// Builds the add-on webview hidden, as a window child created after the
+/// chrome and the tabs, remembers its view for raising, then loads `url`.
+pub fn build_addon(
+    hosts: &Hosts,
+    builder: WebViewBuilder<'_>,
+    url: &str,
+    _origin_prefix: &str,
+) -> Result<WebView, String> {
+    let webview = builder
+        .build_as_child(&hosts._window)
+        .map_err(|e| e.to_string())?;
+    let _ = webview.set_visible(false);
+    *hosts.addon_view.borrow_mut() = Some(webview.webview().into_super().into_super());
+    webview.load_url(url).map_err(|e| e.to_string())?;
+    Ok(webview)
+}
+
+/// The add-on's view is being dropped; stop raising it. wry removes the
+/// view from the window when the caller drops the webview.
+pub fn destroy_addon(hosts: &Hosts) {
+    hosts.addon_view.borrow_mut().take();
+}
+
+/// The area the add-on may occupy, in window coordinates (logical px, top
+/// left): the active page's rectangle from the last layout, or the whole
+/// window before the first one.
+pub fn addon_area(hosts: &Hosts, active: Option<&WebView>) -> (f64, f64, f64, f64) {
+    let area = hosts.page_area.get();
+    if active.is_some() && area.2 > 0.0 && area.3 > 0.0 {
+        return area;
+    }
+    let (w, h) = logical_window_size(hosts);
+    (0.0, 0.0, w, h)
+}
+
+/// Places the add-on at `rect` (relative to the area's origin `area`) and
+/// lifts it above every content view, or hides it.
+pub fn place_addon_in(
+    hosts: &Hosts,
+    webview: &WebView,
+    area: (f64, f64),
+    rect: (f64, f64, f64, f64),
+    visible: bool,
+) {
+    if !visible {
+        let _ = webview.set_visible(false);
+        return;
+    }
+    let (x, y, w, h) = super::addon_window_rect(area, rect);
+    set_bounds_logical(webview, x, y, w, h);
+    #[cfg(debug_assertions)]
+    crate::addon_window_timing::applied();
+    let _ = webview.set_visible(true);
+    raise_addon(hosts);
+}
+
+/// Lifts the add-on above every sibling. A content view built or reordered
+/// later lands in front of it, so this runs after every tab build, show and
+/// layout. Deferred through the main queue for the reason `reorder_views`
+/// gives, and a no-op when the add-on is already frontmost.
+pub fn raise_addon(hosts: &Hosts) {
+    let Some(view) = hosts.addon_view.borrow().clone() else {
+        return;
+    };
+    let view = MainQueueSend(view);
+    DispatchQueue::main().exec_async(move || {
+        let view = view.into_inner();
+        // SAFETY: main-thread-only view access, inside the main-queue block.
+        let content = view.window().and_then(|w| w.contentView());
+        let Some(content) = content else { return };
+        let front = content.subviews().lastObject();
+        if front.as_deref().is_some_and(|f| std::ptr::eq(f, &*view)) {
+            return;
+        }
+        content.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Above, None);
+    });
+}
+
+/// Asks the user for a folder to export an add-on's data into. Modal on the
+/// main thread, as `pick_file_to_open`. None on cancel.
+pub fn pick_addon_export_folder(
+    _hosts: &Hosts,
+    title: &str,
+    choose: &str,
+    _cancel: &str,
+) -> Option<std::path::PathBuf> {
+    let mtm = main_thread_marker();
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(false);
+    panel.setCanChooseDirectories(true);
+    panel.setCanCreateDirectories(true);
+    panel.setAllowsMultipleSelection(false);
+    panel.setTitle(Some(&NSString::from_str(title)));
+    panel.setPrompt(Some(&NSString::from_str(choose)));
+    if panel.runModal() != objc2_app_kit::NSModalResponseOK {
+        return None;
+    }
+    let urls = panel.URLs();
+    let url = urls.firstObject()?;
+    url.path().map(|p| std::path::PathBuf::from(p.to_string()))
 }
 
 /// Whether a docked pane can actually be laid out on this backend. False: a
@@ -2641,6 +2788,7 @@ mod macos_backend_tests {
             id: 7,
             state: Rc::new(RefCell::new(TabState::new(policy))),
             youtube_script: RefCell::new(false),
+            selection: crate::addon_selection::Capture::new(7),
         }
     }
 

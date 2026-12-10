@@ -146,6 +146,26 @@ else
   echo "  (no DNS UI gate in this tree)"
 fi
 
+echo "=== gate 1c4: every block in the stylesheets is closed ==="
+# A lost closing brace makes the browser swallow every rule after it, silently:
+# the Assistant's rows rendered unstyled for a day because a merge dropped the
+# "}" of the rule before them. Comments and quoted strings are skipped.
+for css in "$CHROME"/*.css; do
+  node -e '
+    const src = require("fs").readFileSync(process.argv[1], "utf8")
+      .replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, " "))
+      .replace(/"(?:[^"\\\n]|\\.)*"|\x27(?:[^\x27\\\n]|\\.)*\x27/g, (q) => q.replace(/[{}]/g, " "));
+    const open = [];
+    let line = 1;
+    for (const ch of src) {
+      if (ch === "\n") line++;
+      else if (ch === "{") open.push(line);
+      else if (ch === "}" && open.pop() === undefined) { console.error("GATE FAIL: " + process.argv[1] + ":" + line + ": a } with no block open"); process.exit(1); }
+    }
+    if (open.length) { console.error("GATE FAIL: " + process.argv[1] + ": block opened at line " + open.join(", ") + " is never closed"); process.exit(1); }
+    console.log("  ok  " + require("path").basename(process.argv[1]) + ": every block closed");
+  ' "$css"
+done
 # Site permissions. Same guard shape and the same reason: this gate is the only
 # check that the panel's controls are honest -- disabled where nothing enforces
 # them, frames named rather than passed off as the page, and a failed grant not
@@ -838,6 +858,16 @@ echo "=== gate 1m2: the local-network boundary's WebSocket guard ==="
 node scripts/local-network-guard-gate.js
 
 echo
+echo "=== gate 1m2b: sockets to public hosts wait for the browser's verdict (1.1.2) ==="
+# The ad and tracker list never reached a WebSocket on Windows (measured on the
+# 1.1.1 release build). The guard now asks over chrome.webview first. Runs the
+# real script with a token against stub realms: the channel and degraded mode,
+# verdicts and acks, forged and stale replies, the token's capture, the
+# stand-in's shape and close rules, one-shot protocols, transactional install,
+# and WebSocketStream.
+node scripts/websocket-check-gate.js
+
+echo
 echo "=== gate 1m3: YouTube video ads script ==="
 # Edits replies the page asked for, in the page's own world, so the two
 # failures that matter are removing something that is not an ad and breaking
@@ -904,6 +934,10 @@ if [ -f scripts/adlist-banner-gate.js ]; then
 else
   echo "  (no adlist-banner gate in this tree)"
 fi
+
+echo
+echo "=== gate 1n2a: site and file names the chrome shows (SecScan run 88) ==="
+node scripts/display-names-gate.js
 
 echo
 echo "=== gate 1n2b: \"Allow ads and trackers on this tab\" ==="
@@ -1259,9 +1293,9 @@ echo "=== gate 1v: the translation panel a user operates ==="
 # panel itself was untested, and both defects this pins were found by driving
 # it by hand rather than by any check.
 if [ -f scripts/translate-panel-gate.js ]; then
-  if ! grep -q 'id="translate-source"' "$CHROME/index.html"; then
+  if ! grep -q 'id="translate-source"' "$CHROME/index.html" || ! grep -q 'id="translate-manage"' "$CHROME/index.html" || ! grep -q 'id="translate-langs"' "$CHROME/index.html"; then
     echo "GATE FAIL: scripts/translate-panel-gate.js exists but index.html" >&2
-    echo "  has no #translate-source; the panel was removed and this gate" >&2
+    echo "  has no #translate-source, #translate-manage or #translate-langs; this gate" >&2
     echo "  would silently vanish" >&2
     exit 1
   fi
@@ -1379,6 +1413,12 @@ else
 fi
 
 echo
+if ! grep -q 'id="addons-panel"' "$CHROME/index.html" || ! grep -q 'id="addon-known-list"' "$CHROME/index.html"; then
+  echo "GATE FAIL: Add-ons panel or known add-on list is missing" >&2
+  exit 1
+fi
+node scripts/addon-manager-gate.js
+
 echo "CHROME JS OK"
 
 echo
