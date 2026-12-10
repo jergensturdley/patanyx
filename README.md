@@ -106,17 +106,25 @@ cargo build --release --bin patanyx
 
 ### macOS (Apple Silicon)
 
-The macOS port renders with WKWebView through the vendored, patched copy of `wry` (see `vendor/wry/PATANYX-PATCH.md`). No extra system packages are needed — WKWebView ships with macOS.
+The macOS port renders with WKWebView through the vendored, patched copy of `wry` (see `vendor/wry/PATANYX-PATCH.md`). WKWebView ships with macOS, so no engine packages are needed. You need Rust from [rustup](https://rustup.rs), the Xcode command line tools (`xcode-select --install`), and ImageMagick for the app icon (`brew install imagemagick`). macOS 14 or newer.
 
 ```bash
 git clone https://github.com/jergensturdley/patanyx.git
 cd patanyx
 git switch patanyx-macos
 
-cargo build --release --bin patanyx
-
-./target/release/patanyx
+scripts/build-macos.sh --install
 ```
+
+That builds the release binary, wraps it in `PATANYX.app` with an icon, and copies the app to `/Applications`, so it opens from Spotlight, Launchpad or the Dock. Options:
+
+| Command | Does |
+|---|---|
+| `scripts/build-macos.sh` | Release build, `target/release/bundle/PATANYX.app` and a zip of it |
+| `scripts/build-macos.sh --check` | Also runs the tests and a smoke run on a throwaway profile |
+| `scripts/build-macos.sh --install` | Also copies the app to `/Applications` |
+
+The plain binary works too: `cargo build --release --bin patanyx`, then `./target/release/patanyx`. Run tests with `cargo test --workspace --lib --bins`; plain `cargo test --workspace` also builds a GTK-only example that does not compile on macOS.
 
 ### Windows (cross-build from Linux)
 
@@ -126,7 +134,12 @@ Official Windows binaries are cross-compiled from Linux with `scripts/build-wind
 
 Prebuilt binaries are published on the [releases page](https://github.com/EdgeXene/patanyx/releases) and at [patanyx.net/download/](https://patanyx.net/download/).
 
-An unofficial Apple Silicon (aarch64-apple-darwin) build of the macOS port is attached to [this fork's releases](https://github.com/jergensturdley/patanyx/releases). It is ad-hoc signed and not notarized, so on first launch macOS may block it: right-click the binary and choose **Open**, or clear the quarantine attribute first (`xattr -d com.apple.quarantine patanyx`).
+Unofficial Apple Silicon builds of the macOS port are attached to [this fork's releases](https://github.com/jergensturdley/patanyx/releases): `PATANYX-macos-aarch64.app.zip` (unzip and drag `PATANYX.app` to Applications) and the plain binary `patanyx-macos-aarch64`, each with a `.sha256`. They are ad-hoc signed and not notarized, so macOS blocks the first launch. Allow it under System Settings > Privacy & Security > **Open Anyway**, or clear the quarantine flag first:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/PATANYX.app
+xattr -d com.apple.quarantine patanyx-macos-aarch64
+```
 
 Every published binary carries a [Sigstore](https://www.sigstore.dev/) bundle. Verify a download before running it:
 
